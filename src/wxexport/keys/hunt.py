@@ -206,11 +206,101 @@ def connect_gadget(frida, address, timeout, log):
     raise RuntimeError(f"{timeout}s 内无法连接 Frida Gadget {address}: {last_error}")
 
 
+def app_process_pids(executable):
+    """以调试副本主程序运行的进程（含初始化阶段 self-exec 出的子进程）。"""
+    executable = executable.resolve()
+    result = subprocess.run(
+        ["pgrep", "-f", str(executable)], capture_output=True, text=True)
+    pids = []
+    for item in result.stdout.split():
+        if not item.isdigit():
+            continue
+        pid = int(item)
+        path = process_path(pid)
+        if path is not None and path.resolve() == executable:
+            pids.append(pid)
+    return pids
+
+
+def official_wechat_pids(app):
+    """官方微信进程；调试副本自身也叫 WeChat，需按可执行文件路径排除。"""
+    debug_executable = (app / "Contents" / "MacOS" / "WeChat").resolve()
+    pids = []
+    for pid in wechat_pids():
+        path = process_path(pid)
+        if path is None or path.resolve() == debug_executable:
+            continue
+        pids.append(pid)
+    return pids
+
+
+def debug_data_ready(debug_data):
+    try:
+        return any(debug_data.expanduser().iterdir())
+    except OSError:
+        return False
+
+
+def check_stray_self_exec(state, executable, gadget_pid, keys, now, log):
+    """检测初始化阶段 self-exec 出的副本进程。
+
+    数据目录缺失时微信会在 Gadget ``on_load: wait`` 期间 exec 一个自己的新
+    进程；新进程持有独立的 Gadget，控制器接不进去，只会满 CPU 空转，微信
+    界面永不出现。返回需要抛出的错误信息，未触发则返回 ``None``。
+    """
+    if keys:
+        state["stray_since"] = 0.0
+        return None
+    stray = [pid for pid in app_process_pids(executable) if pid != gadget_pid]
+    if not stray:
+        state["stray_since"] = 0.0
+        return None
+    if not state["stray_since"]:
+        state["stray_since"] = now
+        log.write(f"stray app process pids={stray}\n")
+        return None
+    if now - state["stray_since"] < 8:
+        return None
+    return (
+        "调试副本在初始化阶段 self-exec 出新进程 (pid "
+        + ", ".join(str(pid) for pid in stray)
+        + ")，该进程的 Gadget 无法被控制器接入，微信界面不会出现。通常是"
+          "调试数据目录为空/缺失导致：请改用 ./run.sh（或 --restart）先建立"
+          "数据快照再启动。详情见 hunt.log")
+
+
+def describe_detach(state, keys, app, debug_data):
+    """把 Gadget 断线翻译成可操作的提示。"""
+    reason = state.get("detach_reason")
+    if keys:
+        return (f"Gadget 会话意外断开（reason={reason}），已有 {len(keys)} 个"
+                "候选密钥，详情见 hunt.log")
+    running = official_wechat_pids(app)
+    if running:
+        return (
+            "Gadget 会话在微信初始化阶段断开：官方微信仍在运行（pid "
+            + ", ".join(str(pid) for pid in running)
+            + "），调试副本无法与官方微信共存。请完全退出 "
+              "/Applications/WeChat.app 后重跑；./run.sh 会自动处理。"
+              "详情见 hunt.log")
+    if not debug_data_ready(debug_data):
+        return (
+            "Gadget 会话在微信初始化阶段断开：调试副本数据目录为空或缺失"
+            f"（{debug_data}），微信会在初始化阶段 self-exec 并卡在 Gadget "
+            "等待，界面不会出现。请使用 ./run.sh（自动建立数据快照）或先运行 "
+            "uv run python -m wxexport.keys.hunt --restart。详情见 hunt.log")
+    return (
+        f"Gadget 会话在微信初始化阶段断开（reason={reason}）。请确认当前终端/"
+        "Codex 具有完全磁盘访问权限，并运行 ./run.sh --refresh-snapshot "
+        "重建调试数据快照。详情见 hunt.log")
+
+
 def macos_main(args):
     from wxexport.sip.config import (
         DEBUG_XWECHAT_FILES, DEFAULT_TARGET, OFFICIAL_XWECHAT_FILES,
     )
     app = (args.app or DEFAULT_TARGET).resolve()
+    executable = app / "Contents" / "MacOS" / "WeChat"
     official_data = args.official_data or OFFICIAL_XWECHAT_FILES
     debug_data = args.debug_data or DEBUG_XWECHAT_FILES
 
@@ -220,7 +310,8 @@ def macos_main(args):
     log = open(LOG_PATH, "a", buffering=1)
     manager = session = None
     keys = set()
-    state = {"armed": False, "last_new": time.time(), "detached": False}
+    state = {"armed": False, "last_new": time.time(), "detached": False,
+             "detach_reason": None, "stray_since": 0.0, "last_scan": 0.0}
 
     try:
         validate_app(app)
@@ -233,7 +324,12 @@ def macos_main(args):
                 refresh=args.refresh_snapshot)
             if redirected:
                 archive_stale_keys()
+            debug_data.expanduser().mkdir(parents=True, exist_ok=True)
             launch_app(app, log)
+        elif not debug_data_ready(debug_data):
+            print(f"[!] 调试副本数据目录为空或缺失: {debug_data}", file=sys.stderr)
+            print("[!] 微信可能在初始化阶段 self-exec 并卡住；建议改用 ./run.sh "
+                  "或 --restart 先建立数据快照", file=sys.stderr)
 
         keys = load_existing_keys()
         if keys:
@@ -269,6 +365,7 @@ def macos_main(args):
 
         def on_detached(reason, crash):
             state["detached"] = True
+            state["detach_reason"] = reason
             log.write(f"detached reason={reason} crash={crash}\n")
 
         session = device.attach(gadget.pid)
@@ -283,12 +380,14 @@ def macos_main(args):
               "touch hunt.stop 可提前停止")
         while time.time() < deadline and not STOP.exists():
             if state["detached"]:
-                if not keys:
-                    raise RuntimeError(
-                        "Gadget 会话在微信初始化阶段断开。请确认当前终端/Codex"
-                        "具有完全磁盘访问权限，并运行 ./run.sh "
-                        "--refresh-snapshot 重建调试数据快照。详情见 hunt.log")
-                raise RuntimeError("Gadget 会话意外断开，详情见 hunt.log")
+                raise RuntimeError(describe_detach(state, keys, app, debug_data))
+            now = time.time()
+            if now - state["last_scan"] >= 2:
+                state["last_scan"] = now
+                stray_error = check_stray_self_exec(
+                    state, executable, gadget.pid, keys, now, log)
+                if stray_error:
+                    raise RuntimeError(stray_error)
             if (args.quiet > 0 and keys
                     and time.time() - state["last_new"] >= args.quiet):
                 print(f"[*] 已 {args.quiet}s 无新密钥，自动停止")
